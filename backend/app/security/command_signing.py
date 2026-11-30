@@ -50,10 +50,21 @@ def get_signing_key() -> SigningKey:
         if _key:
             return _key
         s = get_settings()
-        path = Path(s.device_ca_dir) / "command-signing.key"
         passphrase = s.device_ca_key_passphrase.encode()
+        # Edge/cloud hosts (ALLOW_EDGE_TLS, e.g. Render) run on an EPHEMERAL container filesystem: a randomly
+        # generated key would be lost on every restart/redeploy and regenerate with a new key id, rotating the
+        # command-signing key. Agents pin the key and refuse all commands once it rotates, so remote actions stop
+        # working after any redeploy. Derive a STABLE Ed25519 key deterministically from the persistent
+        # DEVICE_CA_KEY_PASSPHRASE secret, so every container (and every restart) computes the identical key.
+        if s.allow_edge_tls:
+            seed = hashlib.sha256(b"cage-command-signing-v1|" + passphrase).digest()  # 32-byte Ed25519 seed
+            k = Ed25519PrivateKey.from_private_bytes(seed)
+            _key = SigningKey(k, _key_id(k.public_key()))
+            return _key
+        # Self-hosted (mTLS) path: a persisted, passphrase-encrypted key file on durable disk.
+        path = Path(s.device_ca_dir) / "command-signing.key"
         if not path.exists():
-            if s.environment == "production" and not s.allow_edge_tls:
+            if s.environment == "production":
                 raise SigningError("Command signing key not found; create it offline (see SECURITY.md)")
             path.parent.mkdir(parents=True, exist_ok=True)
             k = Ed25519PrivateKey.generate()
