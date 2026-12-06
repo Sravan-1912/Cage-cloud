@@ -24,9 +24,16 @@ class Settings(BaseSettings):
     # Address phones use to reach the API (pairing QR). Defaults to PUBLIC_BASE_URL; in development set it to this
     # machine's LAN address (e.g. http://192.168.1.20:8000) because a phone cannot reach "localhost".
     phone_api_base_url: str | None = None
-    # Optional: a Google Geolocation API key enables accurate Wi-Fi positioning for endpoints. When unset, endpoint
-    # location falls back to approximate IP-based geolocation. Either way the source + accuracy radius are shown.
+    # Endpoint geolocation is tiered and fails over automatically; the source + accuracy radius are always recorded.
+    #   Tier 2 (Wi-Fi triangulation): a Google Geolocation API key is the accurate option; when it is unset or fails,
+    #   the key-less, self-hostable beaconDB (MLS-compatible) is tried. Set beacondb_url to "" to disable that fallback.
+    #   Tier 3 (IP fallback): a local MaxMind GeoLite2-City .mmdb gives offline city-level positions with no API latency;
+    #   a GeoIP2 Anonymous-IP .mmdb flags VPN/proxy/Tor. When no DB is configured, the free ip-api.com network lookup is
+    #   used (and its proxy/hosting flags drive VPN suspicion instead).
     google_geolocation_api_key: str | None = None
+    beacondb_url: str | None = "https://api.beacondb.net/v1/geolocate"
+    geoip_city_db: str | None = None       # path to GeoLite2-City.mmdb (optional)
+    geoip_anonymous_db: str | None = None  # path to GeoIP2-Anonymous-IP.mmdb (optional)
     expose_api_docs: bool = False
 
     database_url: str
@@ -75,11 +82,6 @@ class Settings(BaseSettings):
     # When true, agent requests must arrive through the mTLS proxy, which forwards the verified client-cert
     # certificate in X-Client-Cert; its SHA-256 fingerprint must match the device's active certificate.
     agent_require_mtls: bool = False
-    # Edge-TLS host (e.g. Render/a reverse proxy terminating HTTPS). When true in production, the guards stop requiring
-    # agent mTLS, a separate migration DB role, and SMTP — the agent channel then authenticates by its per-request
-    # signature alone (timestamp + nonce + body hash + device key). Weaker than mTLS-as-designed; for hosted
-    # demos/friend-testing, not hardened production.
-    allow_edge_tls: bool = False
     heartbeat_retention_days: int = 30
     command_job_ttl_hours: int = 72
     agent_silence_alert_minutes: int = 15
@@ -107,14 +109,14 @@ class Settings(BaseSettings):
                 raise ValueError("COOKIE_SECURE must be true in production")
             if not self.redis_url:
                 raise ValueError("REDIS_URL is required in production (rate limiting)")
-            if not self.smtp_host and not self.allow_edge_tls:
+            if not self.smtp_host:
                 raise ValueError("SMTP_HOST is required in production")
             if self.data_encryption_key == self.audit_hmac_key:
                 raise ValueError("DATA_ENCRYPTION_KEY and AUDIT_HMAC_KEY must differ")
             if len(self.device_ca_key_passphrase) < 24:
                 raise ValueError("DEVICE_CA_KEY_PASSPHRASE (>=24 chars) is required in production")
-            if not self.agent_require_mtls and not self.allow_edge_tls:
-                raise ValueError("AGENT_REQUIRE_MTLS must be true in production (or set ALLOW_EDGE_TLS=true for an edge-TLS host)")
+            if not self.agent_require_mtls:
+                raise ValueError("AGENT_REQUIRE_MTLS must be true in production")
             if not self.public_base_url.startswith("https://"):
                 raise ValueError("PUBLIC_BASE_URL must be https:// in production")
             bad = [o for o in self.allowed_origins if not o.startswith("https://") or "localhost" in o or "127.0.0.1" in o]
@@ -124,8 +126,7 @@ class Settings(BaseSettings):
                 raise ValueError("SQLite is not supported in production; use PostgreSQL")
             from urllib.parse import urlparse
             api_user = urlparse(self.database_url).username
-            if (not self.allow_edge_tls and self.migration_database_url and api_user
-                    and api_user == urlparse(self.migration_database_url).username):
+            if self.migration_database_url and api_user and api_user == urlparse(self.migration_database_url).username:
                 raise ValueError("the API must not connect as the schema owner; use the least-privilege role in DATABASE_URL")
         if not self.device_ca_key_passphrase:
             # Development/test only: derive a passphrase so the auto-created dev CA key is never stored in clear.
